@@ -4,6 +4,7 @@
 
 ### CivitAI Browser
 
+- **Downloads keep their names.** Files were sometimes saved as `Lora.safetensors`, and each new download replaced the last one. Files are now named from the CivitAI API. If that name is generic, the model and version names are used instead. A **Save As** box lets you rename a file before downloading, and an existing file is never overwritten: a `_1`, `_2` suffix is added. To rename LoRAs already saved as `Lora.safetensors`, run `tools/fix_lora_names.py` once (see the comment at the top of that script).
 - **Live base model list.** Base models and model types are fetched from the CivitAI API (`/api/v1/enums`) each time WanGP starts. If CivitAI can't be reached, the last fetched list (`civitai_enums_cache.json`) is used, then a built-in list of current major models.
 - **Searchable base models.** A "Find Base Models" box filters the list as you type. "Select all matches" and "Clear selection" make multi-model filters quick.
 - **Simpler, more reliable search.**

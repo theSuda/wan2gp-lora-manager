@@ -731,8 +731,11 @@ class LoraManagerPlugin(WAN2GPPlugin):
                     self.ver_dd = gr.Dropdown(label="Version", interactive=True)
                     self.file_dd = gr.Dropdown(label="File", interactive=True)
                 
-                self.target_folder = gr.Textbox(label="Target Folder / Category", value="loras", interactive=True)
-                
+                with gr.Row():
+                    self.target_folder = gr.Textbox(label="Target Folder / Category", value="loras", interactive=True, scale=2)
+                    self.save_name = gr.Textbox(label="Save As (file name)", interactive=True, scale=2,
+                                                info="Taken from CivitAI; edit to rename. Existing files are never overwritten.")
+
                 self.dl_btn = gr.Button("Download to Wan2GP", variant="primary")
                 self.dl_status = gr.Textbox(label="Download Status", interactive=False)
                 self.media_area = gr.HTML()
@@ -768,7 +771,8 @@ class LoraManagerPlugin(WAN2GPPlugin):
         self.ver_dd.change(self.update_version_files, [self.ver_dd, self.civit_model_data], [self.file_dd, self.media_area, self.target_folder])
 
         self.back_btn.click(lambda: gr.Tabs(selected="browse_tab"), None, self.civit_tabs)
-        self.dl_btn.click(self.download_model, [self.file_dd, self.api_key, self.state, self.civit_model_data, self.target_folder], [self.dl_status])
+        self.file_dd.change(self.suggest_save_name, [self.file_dd, self.civit_model_data], [self.save_name])
+        self.dl_btn.click(self.download_model, [self.file_dd, self.api_key, self.state, self.civit_model_data, self.target_folder, self.save_name], [self.dl_status])
         log(f"CivitAI Browser UI built: {len(self.civit_base_models)} base models, {len(self.civit_model_types)} types, "
             f"saved filters sort={d_sort!r} period={d_period!r} types={d_types} base={d_base} page_size={d_page_size}")
 
@@ -1220,7 +1224,58 @@ class LoraManagerPlugin(WAN2GPPlugin):
         
         return gr.update(choices=file_opts, value=file_opts[0][1] if file_opts else None), media_html, new_target_folder
 
-    def download_model(self, url, key, state, model_data, target_dir_input):
+    # ---------- Download file naming ----------
+    # File stems trainers commonly emit; these say nothing about the LoRA and collide with each other.
+    GENERIC_FILE_STEMS = {"lora", "model", "lora_model", "lora_weights", "pytorch_lora_weights", "adapter_model",
+                          "diffusion_pytorch_model", "output", "last", "final", "checkpoint", "weights", "untitled"}
+
+    @staticmethod
+    def find_version_file(model_data, url):
+        """(version, file) dicts for a download URL, or (None, None)."""
+        if not model_data or not url: return None, None
+        versions = model_data.get('modelVersions', []) or ([model_data['version']] if 'version' in model_data else [])
+        for v in versions:
+            for f in v.get('files', []):
+                if f.get('downloadUrl') == url:
+                    return v, f
+        return None, None
+
+    @staticmethod
+    def sanitize_filename(name):
+        """Make a name safe for Windows/Linux file systems."""
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '', str(name or ''))
+        name = re.sub(r'\s+', '_', name).strip(' ._')
+        return name[:150]
+
+    def build_save_name(self, model_data, version, file_info):
+        """CivitAI's file name, or '<model>_<version>.<ext>' when that name is missing or generic (e.g. Lora.safetensors)."""
+        api_name = self.sanitize_filename((file_info or {}).get('name', ''))
+        stem, ext = os.path.splitext(api_name)
+        ext = ext or ".safetensors"
+        if stem and stem.lower() not in self.GENERIC_FILE_STEMS:
+            return stem + ext
+        parts = [(model_data or {}).get('name', ''), (version or {}).get('name', '')]
+        stem = self.sanitize_filename("_".join(p for p in parts if p)) or stem or f"civitai_{(model_data or {}).get('id', 'model')}"
+        return stem + ext
+
+    def suggest_save_name(self, url, model_data):
+        version, file_info = self.find_version_file(model_data, url)
+        return self.build_save_name(model_data, version, file_info) if file_info else ""
+
+    def resolve_save_path(self, target_dir, requested, model_data, version, file_info):
+        """Final, non-colliding path. Keeps the API file's extension if the user's name has none."""
+        default = self.build_save_name(model_data, version, file_info)
+        fname = self.sanitize_filename(requested) or default
+        if not os.path.splitext(fname)[1]:
+            fname += os.path.splitext(default)[1]
+        stem, ext = os.path.splitext(fname)
+        path, n = os.path.join(target_dir, fname), 1
+        while os.path.exists(path):
+            path = os.path.join(target_dir, f"{stem}_{n}{ext}")
+            n += 1
+        return path
+
+    def download_model(self, url, key, state, model_data, target_dir_input, save_name=""):
         if not url: return "No file selected"
         is_checkpoint = False
 
@@ -1239,7 +1294,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
                 if found: break
 
         if is_checkpoint:
-            return self.create_finetune_definition(url, model_data, key, target_dir_input)
+            return self.create_finetune_definition(url, model_data, key, target_dir_input, save_name)
 
         target_dir = target_dir_input.strip()
         if not target_dir: target_dir = "loras"
@@ -1254,22 +1309,10 @@ class LoraManagerPlugin(WAN2GPPlugin):
             r = requests.get(url, headers=self.get_headers(key), stream=True)
             r.raise_for_status()
 
-            fname = "model.safetensors"
-            selected_version = None
-            
-            versions = model_data.get('modelVersions', [])
-            for v in versions:
-                for f in v.get('files', []):
-                    if f['downloadUrl'] == url:
-                        fname = f['name']
-                        selected_version = v
-                        break
-                if selected_version: break
-
-            if "content-disposition" in r.headers and "filename=" in r.headers["content-disposition"]:
-                fname = r.headers["content-disposition"].split("filename=")[1].strip('"').strip(';')
-            
-            save_path = os.path.join(target_dir, fname)
+            # Name comes from the API (or the user), never from the download's Content-Disposition,
+            # which is often a generic "Lora.safetensors" that overwrote earlier downloads.
+            selected_version, file_info = self.find_version_file(model_data, url)
+            save_path = self.resolve_save_path(target_dir, save_name, model_data, selected_version, file_info)
 
             with open(save_path, 'wb') as f:
                 for chunk in r.iter_content(1024*1024): f.write(chunk)
@@ -1310,7 +1353,7 @@ class LoraManagerPlugin(WAN2GPPlugin):
             traceback.print_exc()
             return f"Error: {e}"
 
-    def create_finetune_definition(self, download_url, model_data, api_key, target_dir=None):
+    def create_finetune_definition(self, download_url, model_data, api_key, target_dir=None, save_name=""):
         civit_base = "Unknown"
         versions = model_data.get('modelVersions', [])
         selected_version = None
@@ -1335,17 +1378,9 @@ class LoraManagerPlugin(WAN2GPPlugin):
             r = requests.get(download_url, headers=self.get_headers(api_key), stream=True)
             r.raise_for_status()
             
-            fname = "model.safetensors"
-            if "content-disposition" in r.headers and "filename=" in r.headers["content-disposition"]:
-                fname = r.headers["content-disposition"].split("filename=")[1].strip('"').strip(';')
-            else:
-                if selected_version:
-                    for f in selected_version.get('files', []):
-                        if f['downloadUrl'] == download_url:
-                            fname = f['name']
-                            break
-            
-            ckpt_path = os.path.join(ckpt_dir, fname)
+            _, file_info = self.find_version_file(model_data, download_url)
+            ckpt_path = self.resolve_save_path(ckpt_dir, save_name, model_data, selected_version, file_info)
+            fname = os.path.basename(ckpt_path)
 
             with open(ckpt_path, 'wb') as f:
                 for chunk in r.iter_content(1024*1024): 
@@ -1682,7 +1717,7 @@ for _name in [
     "load_civitai_enums", "create_manager_ui", "create_browser_ui", "on_tab_select",
     "force_refresh", "render_lora_grid", "batch_update_metadata",
     "run_search", "next_page", "prev_page", "fetch_page",
-    "on_select_model", "update_version_files", "download_model", "create_finetune_definition",
+    "on_select_model", "update_version_files", "suggest_save_name", "download_model", "create_finetune_definition",
     "bridge_manager_to_browser", "show_lora_details", "refetch_lora_details", "save_lora_triggers",
     "apply_lora_to_generator", "sync_from_generator",
     "filter_base_choices", "select_base_matches",
